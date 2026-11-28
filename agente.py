@@ -2,6 +2,7 @@
 
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -9,6 +10,8 @@ from dotenv import load_dotenv
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
+
+from ferramentas import ErroConsulta, ProdutoConsultado, consultar_produto
 
 
 class Decisao(BaseModel):
@@ -22,7 +25,10 @@ class Estado(TypedDict, total=False):
     resposta: str
 
 
-def construir_grafo(modelo):
+def construir_grafo(
+    modelo,
+    ferramenta: Callable[[str], ProdutoConsultado] | None = None,
+):
     classificador = modelo.with_structured_output(Decisao)
 
     def interpretar(estado: Estado) -> dict:
@@ -37,12 +43,34 @@ def construir_grafo(modelo):
         codigo = next(iter(codigos)) if len(codigos) == 1 else ""
         return {"rota": decisao.rota, "codigo": codigo}
 
-    def sinalizar_consulta(estado: Estado) -> dict:
+    def executar_consulta(estado: Estado) -> dict:
         codigo = estado["codigo"]
         if not codigo:
             return {"resposta": "Informe um único código de produto, como PRD-001."}
-        return {"resposta": f"Consulta ao produto {codigo} identificada. "
-                            "A chamada à API será integrada na próxima etapa."}
+        if ferramenta is None:
+            return {"resposta": f"Consulta ao produto {codigo} identificada. "
+                                "A chamada à API será integrada na próxima etapa."}
+        try:
+            produto = ferramenta(codigo)
+        except ErroConsulta as erro:
+            return {"resposta": str(erro)}
+
+        if produto.quantidade_atual == 0:
+            situacao = "esgotado"
+        elif produto.quantidade_atual < produto.estoque_minimo:
+            situacao = "baixo"
+        else:
+            situacao = "normal"
+
+        recomendacao = " Recomendo repor o estoque." if situacao != "normal" else ""
+        return {
+            "resposta": (
+                f"{produto.nome} ({produto.codigo}). "
+                f"Quantidade atual: {produto.quantidade_atual} {produto.unidade}. "
+                f"Estoque mínimo: {produto.estoque_minimo} {produto.unidade}. "
+                f"Estoque {situacao}.{recomendacao}"
+            )
+        }
 
     def responder(estado: Estado) -> dict:
         if estado["rota"] == "fora_do_escopo":
@@ -56,15 +84,15 @@ def construir_grafo(modelo):
 
     grafo = StateGraph(Estado)
     grafo.add_node("interpretar", interpretar)
-    grafo.add_node("sinalizar_consulta", sinalizar_consulta)
+    grafo.add_node("executar_consulta", executar_consulta)
     grafo.add_node("responder", responder)
     grafo.add_edge(START, "interpretar")
     grafo.add_conditional_edges("interpretar", lambda estado: estado["rota"], {
-        "consulta": "sinalizar_consulta",
+        "consulta": "executar_consulta",
         "conceito": "responder",
         "fora_do_escopo": "responder",
     })
-    grafo.add_edge("sinalizar_consulta", END)
+    grafo.add_edge("executar_consulta", END)
     grafo.add_edge("responder", END)
     return grafo.compile()
 
@@ -85,7 +113,7 @@ def main():
         timeout=30,
         max_retries=1,
     )
-    estado = construir_grafo(modelo).invoke({"pergunta": pergunta})
+    estado = construir_grafo(modelo, ferramenta=consultar_produto).invoke({"pergunta": pergunta})
     print(f"Rota: {estado['rota']}")
     print(estado["resposta"])
 
