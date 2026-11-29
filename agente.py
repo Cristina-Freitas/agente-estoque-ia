@@ -11,11 +11,15 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
 
-from ferramentas import ErroConsulta, ProdutoConsultado, consultar_produto
+from ferramentas import ErroConsulta, ProdutoConsultado, consultar_produto, listar_produtos
+
+
+Filtro = Literal["todos", "disponiveis", "abaixo_do_minimo", "normal", "esgotados"]
 
 
 class Decisao(BaseModel):
-    rota: Literal["consulta", "conceito", "fora_do_escopo"]
+    rota: Literal["consulta", "listagem", "conceito", "fora_do_escopo"]
+    filtro: Filtro = "todos"
 
 
 class Estado(TypedDict, total=False):
@@ -23,6 +27,35 @@ class Estado(TypedDict, total=False):
     rota: str
     codigo: str
     resposta: str
+    filtro: Filtro
+
+
+def situacao_estoque(produto: ProdutoConsultado) -> str:
+    if produto.quantidade_atual == 0:
+        return "esgotado"
+    if produto.quantidade_atual < produto.estoque_minimo:
+        return "baixo"
+    return "normal"
+
+
+def formatar_listagem(filtro: Filtro) -> str:
+    filtros = {
+        "todos": lambda produto: True,
+        "disponiveis": lambda produto: produto.quantidade_atual > 0,
+        "abaixo_do_minimo": lambda produto: produto.quantidade_atual < produto.estoque_minimo,
+        "normal": lambda produto: situacao_estoque(produto) == "normal",
+        "esgotados": lambda produto: situacao_estoque(produto) == "esgotado",
+    }
+    produtos = [produto for produto in listar_produtos() if filtros[filtro](produto)]
+    if not produtos:
+        return "Nenhum produto corresponde ao filtro solicitado."
+    linhas = [
+        f"- **{produto.codigo} · {produto.nome}** — disponível: {produto.quantidade_atual} "
+        f"{produto.unidade}, mínimo: {produto.estoque_minimo} {produto.unidade}, "
+        f"estoque {situacao_estoque(produto)}."
+        for produto in produtos
+    ]
+    return f"**Produtos encontrados: {len(produtos)}**\n\n" + "\n".join(linhas)
 
 
 def construir_grafo(
@@ -35,13 +68,17 @@ def construir_grafo(
         pergunta = estado["pergunta"]
         decisao = classificador.invoke([
             ("system", "Classifique a pergunta. Use consulta para pedidos de dados reais "
-             "sobre produtos ou estoque, conceito para dúvidas teóricas de estoque e "
+             "de um produto ou de códigos específicos. Use listagem para pedidos de vários "
+             "produtos por situação, sem códigos específicos. Na rota listagem, indique o filtro: "
+             "todos para o catálogo inteiro, disponiveis para produtos em estoque, "
+             "abaixo_do_minimo para produtos abaixo do mínimo, normal para estoque normal "
+             "ou em dia e esgotados para sem estoque. Use conceito para dúvidas teóricas e "
              "fora_do_escopo para outros assuntos ou pedidos de alteração de dados."),
             ("human", pergunta),
         ])
         codigos = set(re.findall(r"\bPRD-[0-9]{3}\b", pergunta.upper()))
         codigo = next(iter(codigos)) if len(codigos) == 1 else ""
-        return {"rota": decisao.rota, "codigo": codigo}
+        return {"rota": decisao.rota, "codigo": codigo, "filtro": decisao.filtro}
 
     def executar_consulta(estado: Estado) -> dict:
         codigo = estado["codigo"]
@@ -55,12 +92,7 @@ def construir_grafo(
         except ErroConsulta as erro:
             return {"resposta": str(erro)}
 
-        if produto.quantidade_atual == 0:
-            situacao = "esgotado"
-        elif produto.quantidade_atual < produto.estoque_minimo:
-            situacao = "baixo"
-        else:
-            situacao = "normal"
+        situacao = situacao_estoque(produto)
 
         recomendacao = " Recomendo repor o estoque." if situacao != "normal" else ""
         return {
@@ -71,6 +103,14 @@ def construir_grafo(
                 f"Estoque {situacao}.{recomendacao}"
             )
         }
+
+    def executar_listagem(estado: Estado) -> dict:
+        if ferramenta is None:
+            return {"resposta": "Listagem identificada. A API é usada no grafo integrado."}
+        try:
+            return {"resposta": formatar_listagem(estado["filtro"])}
+        except ErroConsulta as erro:
+            return {"resposta": str(erro)}
 
     def responder(estado: Estado) -> dict:
         if estado["rota"] == "fora_do_escopo":
@@ -85,14 +125,17 @@ def construir_grafo(
     grafo = StateGraph(Estado)
     grafo.add_node("interpretar", interpretar)
     grafo.add_node("executar_consulta", executar_consulta)
+    grafo.add_node("executar_listagem", executar_listagem)
     grafo.add_node("responder", responder)
     grafo.add_edge(START, "interpretar")
     grafo.add_conditional_edges("interpretar", lambda estado: estado["rota"], {
         "consulta": "executar_consulta",
+        "listagem": "executar_listagem",
         "conceito": "responder",
         "fora_do_escopo": "responder",
     })
     grafo.add_edge("executar_consulta", END)
+    grafo.add_edge("executar_listagem", END)
     grafo.add_edge("responder", END)
     return grafo.compile()
 
